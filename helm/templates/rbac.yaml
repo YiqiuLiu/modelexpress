@@ -20,6 +20,10 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
+  # Cold-start donor leases (MX_P2P_COLD_START on the kubernetes backend)
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "delete"]
   # Model registry (MX_METADATA_BACKEND=kubernetes)
   - apiGroups: ["modelexpress.nvidia.com"]
     resources: ["modelcacheentries", "modelcacheentries/status"]

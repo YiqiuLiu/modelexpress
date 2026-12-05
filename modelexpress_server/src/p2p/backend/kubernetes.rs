@@ -14,15 +14,88 @@ use crate::p2p::k8s_types::{
 };
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use k8s_openapi::{api::core::v1::ConfigMap, apimachinery::pkg::apis::meta::v1::OwnerReference};
+use k8s_openapi::{
+    api::{
+        coordination::v1::{Lease, LeaseSpec},
+        core::v1::ConfigMap,
+    },
+    apimachinery::pkg::apis::meta::v1::{MicroTime, OwnerReference},
+    jiff::{SignedDuration, Timestamp},
+};
 use kube::{
     Client,
-    api::{Api, ListParams, Patch, PatchParams, PostParams},
+    api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions},
 };
 use modelexpress_common::grpc::p2p::{SourceIdentity, SourceStatus, WorkerMetadata};
 use serde_json::json;
 use std::collections::BTreeMap;
 use tracing::{debug, info, warn};
+
+const DONOR_LEASE_PREFIX: &str = "mx-donor-";
+/// 63-character object-name limit minus the prefix.
+const DONOR_LEASE_KEY_MAX: usize = 54;
+
+fn donor_lease_name(compatibility_key: &str, owner_token: &str) -> MetadataResult<String> {
+    if compatibility_key.is_empty() || owner_token.is_empty() {
+        return Err("donor lease compatibility key and owner token must not be empty".into());
+    }
+    let valid = compatibility_key.len() <= DONOR_LEASE_KEY_MAX
+        && compatibility_key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid || compatibility_key.ends_with('-') {
+        return Err(format!("invalid donor lease compatibility key '{compatibility_key}'").into());
+    }
+    Ok(format!("{DONOR_LEASE_PREFIX}{compatibility_key}"))
+}
+
+fn donor_lease_seconds(duration: std::time::Duration) -> MetadataResult<i32> {
+    let secs = duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0));
+    match i32::try_from(secs) {
+        Ok(secs) if secs > 0 => Ok(secs),
+        _ => Err("donor lease duration must be between 1 s and i32::MAX s".into()),
+    }
+}
+
+/// A lease with no holder, no renew time or no duration counts as expired, so a
+/// half-written object can always be taken over.
+fn donor_lease_expired(spec: &LeaseSpec, now: Timestamp) -> bool {
+    let (Some(_), Some(renewed), Some(secs)) = (
+        spec.holder_identity.as_deref().filter(|h| !h.is_empty()),
+        spec.renew_time.as_ref().or(spec.acquire_time.as_ref()),
+        spec.lease_duration_seconds,
+    ) else {
+        return true;
+    };
+    match renewed
+        .0
+        .checked_add(SignedDuration::from_secs(i64::from(secs)))
+    {
+        Ok(expiry) => expiry <= now,
+        Err(_) => false,
+    }
+}
+
+fn donor_lease_held_by(spec: &LeaseSpec, owner_token: &str, now: Timestamp) -> bool {
+    spec.holder_identity.as_deref() == Some(owner_token) && !donor_lease_expired(spec, now)
+}
+
+fn donor_lease_spec(owner_token: &str, secs: i32, now: Timestamp, transitions: i32) -> LeaseSpec {
+    LeaseSpec {
+        holder_identity: Some(owner_token.to_string()),
+        lease_duration_seconds: Some(secs),
+        acquire_time: Some(MicroTime(now)),
+        renew_time: Some(MicroTime(now)),
+        lease_transitions: Some(transitions),
+        ..Default::default()
+    }
+}
+
+fn is_api_conflict(err: &kube::Error) -> bool {
+    matches!(err, kube::Error::Api(e) if e.code == 409 || e.code == 404)
+}
 
 /// Kubernetes backend for metadata storage
 pub struct KubernetesBackend {
@@ -47,6 +120,10 @@ impl KubernetesBackend {
 
     /// Get the API handle for ConfigMaps
     fn configmap_api(&self) -> Api<ConfigMap> {
+        Api::namespaced(self.client.clone(), &self.namespace)
+    }
+
+    fn lease_api(&self) -> Api<Lease> {
         Api::namespaced(self.client.clone(), &self.namespace)
     }
 
@@ -209,6 +286,114 @@ impl MetadataBackend for KubernetesBackend {
             self.namespace
         );
         Ok(())
+    }
+
+    /// Acquire a donor lease: create the Lease, or take over an expired one with
+    /// an update conditioned on its resourceVersion. Losing either race is `false`.
+    async fn try_acquire_donor_lease(
+        &self,
+        compatibility_key: &str,
+        owner_token: &str,
+        duration: std::time::Duration,
+    ) -> MetadataResult<bool> {
+        let name = donor_lease_name(compatibility_key, owner_token)?;
+        let secs = donor_lease_seconds(duration)?;
+        let api = self.lease_api();
+        let now = Timestamp::now();
+        let Some(mut existing) = api.get_opt(&name).await? else {
+            let lease = Lease {
+                metadata: kube::api::ObjectMeta {
+                    name: Some(name.clone()),
+                    namespace: Some(self.namespace.clone()),
+                    labels: Some(BTreeMap::from([(
+                        "app.kubernetes.io/managed-by".to_string(),
+                        "modelexpress".to_string(),
+                    )])),
+                    ..Default::default()
+                },
+                spec: Some(donor_lease_spec(owner_token, secs, now, 0)),
+            };
+            return match api.create(&PostParams::default(), &lease).await {
+                Ok(_) => {
+                    info!("Acquired donor lease '{name}' (created)");
+                    Ok(true)
+                }
+                Err(e) if is_api_conflict(&e) => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        };
+        let spec = existing.spec.clone().unwrap_or_default();
+        if !donor_lease_expired(&spec, now) {
+            return Ok(false);
+        }
+        let transitions = spec.lease_transitions.unwrap_or(0).saturating_add(1);
+        existing.spec = Some(donor_lease_spec(owner_token, secs, now, transitions));
+        match api.replace(&name, &PostParams::default(), &existing).await {
+            Ok(_) => {
+                info!("Acquired donor lease '{name}' (took over an expired lease)");
+                Ok(true)
+            }
+            Err(e) if is_api_conflict(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn renew_donor_lease(
+        &self,
+        compatibility_key: &str,
+        owner_token: &str,
+        duration: std::time::Duration,
+    ) -> MetadataResult<bool> {
+        let name = donor_lease_name(compatibility_key, owner_token)?;
+        let secs = donor_lease_seconds(duration)?;
+        let api = self.lease_api();
+        let now = Timestamp::now();
+        let Some(mut existing) = api.get_opt(&name).await? else {
+            return Ok(false);
+        };
+        let mut spec = existing.spec.clone().unwrap_or_default();
+        if !donor_lease_held_by(&spec, owner_token, now) {
+            return Ok(false);
+        }
+        spec.renew_time = Some(MicroTime(now));
+        spec.lease_duration_seconds = Some(secs);
+        existing.spec = Some(spec);
+        match api.replace(&name, &PostParams::default(), &existing).await {
+            Ok(_) => Ok(true),
+            Err(e) if is_api_conflict(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn release_donor_lease(
+        &self,
+        compatibility_key: &str,
+        owner_token: &str,
+    ) -> MetadataResult<bool> {
+        let name = donor_lease_name(compatibility_key, owner_token)?;
+        let api = self.lease_api();
+        let Some(existing) = api.get_opt(&name).await? else {
+            return Ok(false);
+        };
+        let spec = existing.spec.clone().unwrap_or_default();
+        if !donor_lease_held_by(&spec, owner_token, Timestamp::now()) {
+            return Ok(false);
+        }
+        let params = DeleteParams {
+            preconditions: Some(Preconditions {
+                resource_version: existing.metadata.resource_version.clone(),
+                uid: existing.metadata.uid.clone(),
+            }),
+            ..Default::default()
+        };
+        match api.delete(&name, &params).await {
+            Ok(_) => {
+                info!("Released donor lease '{name}'");
+                Ok(true)
+            }
+            Err(e) if is_api_conflict(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn publish_metadata(
@@ -859,6 +1044,79 @@ impl TryFrom<ArtifactSourceStatus> for ArtifactSourceMetadataRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_800_000_000_i64.saturating_add(secs)).expect("valid timestamp")
+    }
+
+    #[test]
+    fn donor_lease_name_accepts_source_ids_and_rejects_bad_keys() {
+        assert_eq!(
+            donor_lease_name("9c7c2757414d97a7", "tok").expect("valid"),
+            "mx-donor-9c7c2757414d97a7"
+        );
+        assert!(donor_lease_name("", "tok").is_err());
+        assert!(donor_lease_name("abc", "").is_err());
+        assert!(donor_lease_name("Upper", "tok").is_err());
+        assert!(donor_lease_name("a/b", "tok").is_err());
+        assert!(donor_lease_name("abc-", "tok").is_err());
+        assert!(donor_lease_name(&"a".repeat(55), "tok").is_err());
+        assert!(donor_lease_name(&"a".repeat(54), "tok").is_ok());
+    }
+
+    #[test]
+    fn donor_lease_seconds_rounds_up_and_rejects_zero() {
+        use std::time::Duration;
+        assert_eq!(
+            donor_lease_seconds(Duration::from_secs(60)).expect("ok"),
+            60
+        );
+        assert_eq!(
+            donor_lease_seconds(Duration::from_millis(1500)).expect("ok"),
+            2
+        );
+        assert_eq!(
+            donor_lease_seconds(Duration::from_millis(1)).expect("ok"),
+            1
+        );
+        assert!(donor_lease_seconds(Duration::ZERO).is_err());
+        assert!(donor_lease_seconds(Duration::from_secs(u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn donor_lease_expiry_follows_renew_time_and_duration() {
+        let spec = donor_lease_spec("owner", 60, at(0), 0);
+        assert!(!donor_lease_expired(&spec, at(59)));
+        assert!(donor_lease_expired(&spec, at(60)));
+        assert!(donor_lease_held_by(&spec, "owner", at(30)));
+        assert!(!donor_lease_held_by(&spec, "other", at(30)));
+        assert!(!donor_lease_held_by(&spec, "owner", at(61)));
+
+        let mut renewed = spec.clone();
+        renewed.renew_time = Some(MicroTime(at(50)));
+        assert!(!donor_lease_expired(&renewed, at(100)));
+        assert!(donor_lease_expired(&renewed, at(110)));
+    }
+
+    #[test]
+    fn incomplete_donor_lease_counts_as_expired() {
+        let now = at(0);
+        assert!(donor_lease_expired(&LeaseSpec::default(), now));
+        let mut spec = donor_lease_spec("owner", 60, now, 0);
+        spec.holder_identity = Some(String::new());
+        assert!(donor_lease_expired(&spec, now));
+        let mut spec = donor_lease_spec("owner", 60, now, 0);
+        spec.lease_duration_seconds = None;
+        assert!(donor_lease_expired(&spec, now));
+        let mut spec = donor_lease_spec("owner", 60, now, 0);
+        spec.renew_time = None;
+        assert!(
+            !donor_lease_expired(&spec, now),
+            "falls back to acquire time"
+        );
+        spec.acquire_time = None;
+        assert!(donor_lease_expired(&spec, now));
+    }
 
     #[test]
     fn artifact_status_rejects_total_size_above_k8s_int64() {
