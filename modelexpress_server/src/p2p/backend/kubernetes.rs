@@ -22,10 +22,14 @@ use k8s_openapi::{
     apimachinery::pkg::apis::meta::v1::{MicroTime, OwnerReference},
     jiff::{SignedDuration, Timestamp},
 };
+use futures::StreamExt;
 use kube::{
     Client,
     api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions},
+    runtime::{WatchStreamExt, reflector, watcher},
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use modelexpress_common::grpc::p2p::{SourceIdentity, SourceStatus, WorkerMetadata};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -101,16 +105,80 @@ fn is_api_conflict(err: &kube::Error) -> bool {
 pub struct KubernetesBackend {
     client: Client,
     namespace: String,
+    cache: Option<reflector::Store<ModelMetadata>>,
+    cache_ready: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Live API calls the backend made for ModelMetadata reads, logged every 30 s.
+static API_LISTS: AtomicU64 = AtomicU64::new(0);
+static API_GETS: AtomicU64 = AtomicU64::new(0);
+static CACHE_READS: AtomicU64 = AtomicU64::new(0);
+
+fn watch_cache_enabled() -> bool {
+    !matches!(
+        std::env::var("MX_K8S_WATCH_CACHE").as_deref().map(str::trim),
+        Ok("0") | Ok("false") | Ok("off")
+    )
 }
 
 impl KubernetesBackend {
     /// Create a new Kubernetes backend
     pub async fn new(namespace: &str) -> MetadataResult<Self> {
         let client = crate::kube_client::connect().await?;
+        let cache_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cache = if watch_cache_enabled() {
+            let api: Api<ModelMetadata> = Api::namespaced(client.clone(), namespace);
+            let (reader, writer) = reflector::store();
+            let stream = reflector(writer, watcher(api, watcher::Config::default()))
+                .default_backoff()
+                .applied_objects();
+            tokio::spawn(async move {
+                stream
+                    .for_each(|event| async move {
+                        if let Err(e) = event {
+                            warn!("ModelMetadata watch error: {e}");
+                        }
+                    })
+                    .await;
+            });
+            info!("ModelMetadata watch cache started in namespace '{namespace}'");
+            let ready_reader = reader.clone();
+            let ready_flag = cache_ready.clone();
+            tokio::spawn(async move {
+                if ready_reader.wait_until_ready().await.is_ok() {
+                    ready_flag.store(true, Ordering::Release);
+                    info!("ModelMetadata watch cache synced ({} objects)", ready_reader.state().len());
+                }
+            });
+            Some(reader)
+        } else {
+            None
+        };
+        tokio::spawn(async {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                info!(
+                    "ModelMetadata reads: api_lists={} api_gets={} cache_reads={}",
+                    API_LISTS.load(Ordering::Relaxed),
+                    API_GETS.load(Ordering::Relaxed),
+                    CACHE_READS.load(Ordering::Relaxed)
+                );
+            }
+        });
         Ok(Self {
             client,
             namespace: namespace.to_string(),
+            cache,
+            cache_ready,
         })
+    }
+
+    /// The cache once it has completed its initial list; before that, reads go to the API server.
+    fn ready_cache(&self) -> Option<&reflector::Store<ModelMetadata>> {
+        self.cache
+            .as_ref()
+            .filter(|_| self.cache_ready.load(Ordering::Acquire))
     }
 
     /// Get the API handle for ModelMetadata CRD
@@ -600,7 +668,18 @@ impl MetadataBackend for KubernetesBackend {
         let api = self.model_metadata_api();
         let cr_name = format!("mx-source-{}-{}", source_id, worker_id);
 
-        let cr = match api.get_opt(&cr_name).await? {
+        let cached = self.ready_cache().map(|store| {
+            CACHE_READS.fetch_add(1, Ordering::Relaxed);
+            store.get(&reflector::ObjectRef::new(&cr_name).within(&self.namespace))
+        });
+        let found = match cached {
+            Some(hit) => hit.map(|cr| (*cr).clone()),
+            None => {
+                API_GETS.fetch_add(1, Ordering::Relaxed);
+                api.get_opt(&cr_name).await?
+            }
+        };
+        let cr = match found {
             Some(cr) => cr,
             None => {
                 debug!(
@@ -711,20 +790,38 @@ impl MetadataBackend for KubernetesBackend {
     ) -> MetadataResult<Vec<super::SourceInstanceInfo>> {
         let api = self.model_metadata_api();
 
+        let source_id_filter = source_id.clone();
         let label_selector = match source_id {
             Some(sid) => format!("modelexpress.nvidia.com/mx-source-id={}", sid),
             None => String::new(),
         };
 
-        let list_params = if label_selector.is_empty() {
-            ListParams::default()
+        let items: Vec<Arc<ModelMetadata>> = if let Some(store) = self.ready_cache() {
+            CACHE_READS.fetch_add(1, Ordering::Relaxed);
+            store
+                .state()
+                .into_iter()
+                .filter(|cr| {
+                    source_id_filter.as_deref().is_none_or(|sid| {
+                        cr.metadata
+                            .labels
+                            .as_ref()
+                            .and_then(|l| l.get("modelexpress.nvidia.com/mx-source-id"))
+                            .is_some_and(|v| v == sid)
+                    })
+                })
+                .collect()
         } else {
-            ListParams::default().labels(&label_selector)
+            let list_params = if label_selector.is_empty() {
+                ListParams::default()
+            } else {
+                ListParams::default().labels(&label_selector)
+            };
+            API_LISTS.fetch_add(1, Ordering::Relaxed);
+            api.list(&list_params).await?.items.into_iter().map(Arc::new).collect()
         };
-
-        let crs = api.list(&list_params).await?;
         let mut result = Vec::new();
-        for cr in crs.items {
+        for cr in items {
             let sid = cr
                 .metadata
                 .labels
@@ -800,7 +897,7 @@ impl MetadataBackend for KubernetesBackend {
             result.push(super::SourceInstanceInfo {
                 source_id: sid,
                 worker_id: iid,
-                model_name: cr.spec.model_name,
+                model_name: cr.spec.model_name.clone(),
                 worker_rank,
                 status,
                 updated_at,
