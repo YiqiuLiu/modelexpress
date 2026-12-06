@@ -1338,7 +1338,11 @@ or whitespace-only:
   nodes use their local plain-HTTP health listener, including when the head uses
   TLS. Rust listener placement follows SGLang's native helper.
 
-Both paths wait for cache files to settle. Weight-metadata policy is unchanged.
+Both paths wait for cache files to settle. On vLLM, an explicit `MX_ARTIFACT_READY_URL` also gates weight
+publication by default, so peers cannot read a worker's weights until its engine is healthy. Set
+`MX_WEIGHTS_READY=loaded` to publish weights as soon as they are loaded (they are final after
+`process_weights_after_loading`) while cache artifacts keep waiting for health. With
+`MX_P2P_COLD_START=1`, this lets followers start receiving before the donor's engine initialization.
 Startup completion does not cover specializations compiled by later requests.
 
 vLLM carries the parsed endpoint to workers through its general-plugin

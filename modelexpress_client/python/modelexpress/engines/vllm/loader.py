@@ -162,6 +162,27 @@ def get_model_loader(device_id: int) -> MxModelLoader | None:
     return _loader_registry.get(device_id)
 
 
+_WEIGHTS_READY_VALUES = ("healthy", "loaded")
+
+
+def validate_weights_ready() -> str:
+    value = envs.MX_WEIGHTS_READY
+    if value not in _WEIGHTS_READY_VALUES:
+        raise ValueError(
+            f"MX_WEIGHTS_READY={value!r} is not one of {', '.join(_WEIGHTS_READY_VALUES)}"
+        )
+    return value
+
+
+def weights_wait_for_health() -> bool:
+    """Whether weight publication waits for MX_ARTIFACT_READY_URL.
+
+    Weights are final once loading returns, so "loaded" publishes them before
+    engine initialization while cache artifacts still wait for health.
+    """
+    return validate_weights_ready() == "healthy"
+
+
 class MxModelLoader(BaseModelLoader):
     """
     Auto-detecting model loader for ModelExpress.
@@ -309,7 +330,7 @@ class MxModelLoader(BaseModelLoader):
                 logger.info("Separate draft identity is incomplete; skipping P2P")
                 ctx.p2p_enabled = False
             draft_gate = _draft_publication_gates.pop(ctx.device_id, None)
-        if envs.MX_ARTIFACT_READY_URL.strip():
+        if envs.MX_ARTIFACT_READY_URL.strip() and weights_wait_for_health():
             # The engine is not healthy until the draft has loaded too, so this
             # already keeps the main publication hidden until then.
             ctx.source_ready_fn = lambda: _vllm_health_ready(ctx)
@@ -430,6 +451,7 @@ class MxModelLoader(BaseModelLoader):
         validate_load_strategy_chain()
         # Up front, so a bad value fails at startup even when P2P or the streamer would load.
         validate_cold_start_format()
+        validate_weights_ready()
 
     def _run_load_strategy_chain(self, model: nn.Module, ctx: LoadContext) -> nn.Module:
         return run_load_strategy_chain(model, ctx)

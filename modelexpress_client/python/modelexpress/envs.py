@@ -112,6 +112,7 @@ if TYPE_CHECKING:
     MX_ARTIFACT_MOONCAKE_DELETE_RETRIES: int
     MX_ARTIFACT_MOONCAKE_DELETE_RETRY_DELAY_SECS: float
     MX_ARTIFACT_READY_URL: str
+    MX_WEIGHTS_READY: str
     MX_ARTIFACT_READY_TIMEOUT_SECS: int
     MX_ARTIFACT_TRANSFER_CHUNK_SIZE: Optional[str]
     # P2P source selection
@@ -383,6 +384,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MX_ARTIFACT_MOONCAKE_DELETE_RETRY_DELAY_SECS", 0.7
     ),
     "MX_ARTIFACT_READY_URL": lambda: os.environ.get("MX_ARTIFACT_READY_URL", ""),
+    # When to publish weights: "healthy" waits for MX_ARTIFACT_READY_URL like the
+    # cache artifacts do; "loaded" publishes as soon as loading finishes.
+    "MX_WEIGHTS_READY": lambda: (
+        os.environ.get("MX_WEIGHTS_READY", "healthy").strip().lower() or "healthy"
+    ),
     "MX_ARTIFACT_READY_TIMEOUT_SECS": lambda: _env_int(
         "MX_ARTIFACT_READY_TIMEOUT_SECS", 1800
     ),
