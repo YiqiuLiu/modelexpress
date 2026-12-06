@@ -468,11 +468,15 @@ class TestAbstractMethodCompleteness:
             loader_mod._loader_registry.pop(3, None)
 
     @pytest.mark.parametrize(
-        ("ready_url", "health_gated"),
-        [("", False), ("http://127.0.0.1:8000/health", True)],
+        ("ready_url", "weights_ready", "health_gated"),
+        [
+            ("", "healthy", False),
+            ("http://127.0.0.1:8000/health", "healthy", True),
+            ("http://127.0.0.1:8000/health", "loaded", False),
+        ],
     )
     def test_load_model_installs_and_schedules_vllm_artifacts(
-        self, ready_url, health_gated
+        self, ready_url, weights_ready, health_gated
     ):
         from modelexpress.engines.vllm import loader as loader_mod
 
@@ -505,7 +509,8 @@ class TestAbstractMethodCompleteness:
             assert ctx_arg is ctx
             events.append("schedule")
 
-        with patch.dict(os.environ, {"MX_ARTIFACT_READY_URL": ready_url}), patch(
+        env = {"MX_ARTIFACT_READY_URL": ready_url, "MX_WEIGHTS_READY": weights_ready}
+        with patch.dict(os.environ, env), patch(
             "modelexpress.engines.vllm.loader.build_vllm_load_context",
             return_value=ctx,
         ), patch(
@@ -3654,3 +3659,13 @@ def test_standalone_native_loader_does_not_receive_mx_readiness_options(monkeypa
     loader.load_weights("model", "model-config")
     assert received == ["model-config", "model"]
     assert config.model_loader_extra_config["modelexpress_artifact_ready_url"] == "http://127.0.0.1:9007/health"
+
+
+def test_weights_ready_rejects_unknown_value(monkeypatch):
+    from modelexpress.engines.vllm import loader as loader_mod
+
+    monkeypatch.setenv("MX_WEIGHTS_READY", "early")
+    with pytest.raises(ValueError, match="MX_WEIGHTS_READY"):
+        loader_mod.validate_weights_ready()
+    monkeypatch.setenv("MX_WEIGHTS_READY", " Loaded ")
+    assert loader_mod.weights_wait_for_health() is False
