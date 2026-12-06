@@ -113,6 +113,17 @@ pub struct KubernetesBackend {
 static API_LISTS: AtomicU64 = AtomicU64::new(0);
 static API_GETS: AtomicU64 = AtomicU64::new(0);
 static CACHE_READS: AtomicU64 = AtomicU64::new(0);
+static STATUS_WRITES: AtomicU64 = AtomicU64::new(0);
+static STATUS_COALESCED: AtomicU64 = AtomicU64::new(0);
+
+/// Heartbeats that change nothing are written at most this often; must stay under the reaper's timeout.
+fn heartbeat_coalesce_ms() -> i64 {
+    std::env::var("MX_K8S_HEARTBEAT_COALESCE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(45)
+        .saturating_mul(1000)
+}
 
 fn watch_cache_enabled() -> bool {
     !matches!(
@@ -159,10 +170,12 @@ impl KubernetesBackend {
             loop {
                 tick.tick().await;
                 info!(
-                    "ModelMetadata reads: api_lists={} api_gets={} cache_reads={}",
+                    "ModelMetadata reads: api_lists={} api_gets={} cache_reads={}; status writes={} coalesced={}",
                     API_LISTS.load(Ordering::Relaxed),
                     API_GETS.load(Ordering::Relaxed),
-                    CACHE_READS.load(Ordering::Relaxed)
+                    CACHE_READS.load(Ordering::Relaxed),
+                    STATUS_WRITES.load(Ordering::Relaxed),
+                    STATUS_COALESCED.load(Ordering::Relaxed)
                 );
             }
         });
@@ -1018,7 +1031,43 @@ impl MetadataBackend for KubernetesBackend {
 
         let max_retries: u32 = 5;
         for attempt in 0..max_retries {
-            let current = api.get(&cr_name).await?;
+            // First attempt reads the cache; a conflict means it was stale, so retries read the API.
+            let cached = if attempt == 0 {
+                self.ready_cache().and_then(|store| {
+                    store.get(&reflector::ObjectRef::new(&cr_name).within(&self.namespace))
+                })
+            } else {
+                None
+            };
+            let current = match cached {
+                Some(cr) => (*cr).clone(),
+                None => {
+                    API_GETS.fetch_add(1, Ordering::Relaxed);
+                    api.get(&cr_name).await?
+                }
+            };
+            if attempt == 0
+                && let Some(w) = current.status.as_ref().and_then(|s| s.worker.as_ref())
+            {
+                let last_ms = w
+                    .updated_at
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(0);
+                let load_same = match (w.source_load, source_load) {
+                    (Some(a), Some(b)) => (a - b).abs() < 0.05,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if w.status == status_name
+                    && load_same
+                    && updated_at.saturating_sub(last_ms) < heartbeat_coalesce_ms()
+                {
+                    STATUS_COALESCED.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
             let mut crd_status = current.status.ok_or_else(|| {
                 format!(
                     "update_status: no status in source '{}' worker '{}'",
@@ -1050,6 +1099,7 @@ impl MetadataBackend for KubernetesBackend {
                 }
             });
 
+            STATUS_WRITES.fetch_add(1, Ordering::Relaxed);
             match api
                 .patch_status(
                     &cr_name,
