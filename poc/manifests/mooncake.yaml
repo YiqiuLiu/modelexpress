@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mooncake
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mc-master, namespace: mooncake, labels: {app: mc-master}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: mc-master}}
+  template:
+    metadata:
+      labels: {app: mc-master}
+      annotations: {karpenter.sh/do-not-disrupt: "true"}
+    spec:
+      nodeSelector: {<cpu-node-label>: <value>}
+      tolerations:
+      - {effect: NoSchedule, key: <cpu-node-taint>, operator: Exists}
+      containers:
+      - name: master
+        image: <registry>/<vllm-runtime-image-with-mooncake>
+        command: ["mooncake_master"]
+        args: ["--rpc_port=50051", "--enable_http_metadata_server=true", "--http_metadata_server_host=0.0.0.0",
+               "--http_metadata_server_port=8080", "--metrics_port=9003"]
+        ports: [{containerPort: 50051, name: rpc}, {containerPort: 8080, name: meta}, {containerPort: 9003, name: metrics}]
+        resources: {requests: {cpu: "2", memory: 4Gi}, limits: {cpu: "4", memory: 8Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mc-master, namespace: mooncake}
+spec:
+  selector: {app: mc-master}
+  ports:
+  - {name: rpc, port: 50051, targetPort: 50051}
+  - {name: meta, port: 8080, targetPort: 8080}
+  - {name: metrics, port: 9003, targetPort: 9003}

@@ -1,0 +1,32 @@
+env:
+  MX_K8S_HEARTBEAT_COALESCE_SECS: "0"
+  MX_METADATA_BACKEND: kubernetes
+  MX_NIXL_BACKEND: LIBFABRIC
+image:
+  pullPolicy: IfNotPresent
+  repository: <registry>/<repository>
+  tag: <server image built from bd99e574>
+imagePullSecrets: []
+nodeSelector:
+  NodeGroupType: core
+persistence:
+  accessMode: ReadWriteOnce
+  enabled: true
+  mountPath: /root
+  size: 10Gi
+  storageClass: gp3
+resources:
+  limits:
+    cpu: 2000m
+    memory: 2Gi
+  requests:
+    cpu: 250m
+    memory: 1Gi
+service:
+  port: 8001
+  type: ClusterIP
+serviceAccount:
+  automount: true
+  create: true
+  rbac:
+    enabled: true
