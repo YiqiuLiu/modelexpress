@@ -111,6 +111,22 @@ pub struct BackendOpLabels {
     pub op: &'static str,
 }
 
+/// Label set for Kubernetes `ModelMetadata` reads.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct K8sReadLabels {
+    /// Trait method that read.
+    pub op: &'static str,
+    /// `cache` when served by the watch cache, `api` for a live API-server call.
+    pub source: &'static str,
+}
+
+/// Label set for Kubernetes heartbeat handling.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct K8sHeartbeatLabels {
+    /// `written`, `coalesced`, or `out_of_order` (older than the stored status).
+    pub result: &'static str,
+}
+
 fn fast_histogram() -> Histogram {
     Histogram::new(buckets::FAST)
 }
@@ -123,6 +139,8 @@ pub struct BackendMetrics {
     ops: Family<BackendLabels, Counter>,
     latency: LatencyFamily,
     in_flight: Family<BackendOpLabels, Gauge>,
+    k8s_reads: Family<K8sReadLabels, Counter>,
+    k8s_heartbeats: Family<K8sHeartbeatLabels, Counter>,
 }
 
 impl BackendMetrics {
@@ -156,11 +174,41 @@ impl BackendMetrics {
             in_flight.clone(),
         );
 
+        let k8s_reads = Family::<K8sReadLabels, Counter>::default();
+        let k8s_heartbeats = Family::<K8sHeartbeatLabels, Counter>::default();
+        let k8s = backend.sub_registry_with_prefix("k8s");
+        k8s.register(
+            "reads",
+            "Kubernetes ModelMetadata reads by method and source (watch cache or API server)",
+            k8s_reads.clone(),
+        );
+        k8s.register(
+            "heartbeats",
+            "Kubernetes status heartbeats by outcome (written, coalesced or out of order)",
+            k8s_heartbeats.clone(),
+        );
+
         Self {
             ops,
             latency,
             in_flight,
+            k8s_reads,
+            k8s_heartbeats,
         }
+    }
+
+    /// Count one Kubernetes `ModelMetadata` read.
+    pub fn k8s_read(&self, op: &'static str, source: &'static str) {
+        self.k8s_reads
+            .get_or_create(&K8sReadLabels { op, source })
+            .inc();
+    }
+
+    /// Count one Kubernetes heartbeat outcome.
+    pub fn k8s_heartbeat(&self, result: &'static str) {
+        self.k8s_heartbeats
+            .get_or_create(&K8sHeartbeatLabels { result })
+            .inc();
     }
 
     /// Mark one operation as started.
@@ -300,6 +348,28 @@ mod tests {
             "{encoded}"
         );
         assert!(!encoded.contains("_total_total"), "{encoded}");
+    }
+
+    #[test]
+    fn k8s_counters_encode_under_the_documented_names() {
+        let mut registry = new_registry();
+        let metrics = BackendMetrics::register(&mut registry);
+        metrics.k8s_read("list_workers", "cache");
+        metrics.k8s_read("list_workers", "cache");
+        metrics.k8s_read("get_metadata", "api");
+        metrics.k8s_heartbeat("coalesced");
+
+        let encoded = encode_text(&registry).unwrap_or_else(|_| String::from("<encode failed>"));
+        for expected in [
+            r#"mx_backend_k8s_reads_total{op="list_workers",source="cache"} 2"#,
+            r#"mx_backend_k8s_reads_total{op="get_metadata",source="api"} 1"#,
+            r#"mx_backend_k8s_heartbeats_total{result="coalesced"} 1"#,
+        ] {
+            assert!(
+                encoded.contains(expected),
+                "{expected} missing from {encoded}"
+            );
+        }
     }
 
     /// A dropped operation is counted, and contributes no latency sample.

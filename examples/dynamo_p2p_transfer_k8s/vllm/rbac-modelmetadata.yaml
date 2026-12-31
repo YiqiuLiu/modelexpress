@@ -77,6 +77,16 @@ rules:
       - get
       - update
       - patch
+  # Cold-start donor leases (MX_P2P_COLD_START)
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - create
+      - update
+      - delete
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

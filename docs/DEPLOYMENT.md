@@ -125,6 +125,8 @@ reachable.
 | `MX_METADATA_BACKEND` | `redis` \| `kubernetes` | yes | Selects the backend for both the P2P metadata store and the model registry |
 | `REDIS_URL` | e.g. `redis://host:6379` | when Redis | Redis connection (or set `MX_REDIS_HOST` / `MX_REDIS_PORT`) |
 | `POD_NAMESPACE` / `MX_METADATA_NAMESPACE` | e.g. `default` | when Kubernetes | Namespace for the `ModelMetadata` and `ModelCacheEntry` CRDs |
+| `MX_K8S_WATCH_CACHE` | `0` (default) \| `1` | no | Kubernetes backend, opt-in: serve `ListSources`, `GetMetadata`, the reaper's scans and heartbeat reads from a watch cache of `ModelMetadata` objects once its initial list has completed. Until then, during a re-list, or when `0`, reads go to the API server. Needs `watch` on `modelmetadatas` |
+| `MX_K8S_HEARTBEAT_COALESCE_SECS` | `0` (default), e.g. `45` | no | Kubernetes backend, opt-in: skip a heartbeat write when the status is unchanged, `source_load` moved by less than 0.05 and the last write is younger than this. `0` writes every heartbeat; `45` suits the default 90 s `MX_HEARTBEAT_TIMEOUT_SECS`. Capped at `MX_HEARTBEAT_TIMEOUT_SECS` minus 45 s (the client's default 30 s heartbeat interval plus 15 s of slack) so a healthy worker is never reaped; the server logs a warning when it lowers the value |
 
 To use the Kubernetes backend in a standalone deployment, apply
 `examples/crds.yaml` before the first deployment and reapply it when upgrading
@@ -134,6 +136,15 @@ installation and upgrade instructions in [`helm/README.md`](../helm/README.md);
 Helm does not update an existing CRD from the chart's `crds/` directory. Then
 either enable `serviceAccount.rbac.enabled=true` on the Helm chart or apply
 `examples/p2p_transfer_k8s/server/kubernetes_backend/rbac-modelmetadata.yaml`.
+
+The Kubernetes backend also implements the cold-start donor leases of
+`MX_P2P_COLD_START` with one `coordination.k8s.io/v1` Lease per source identity,
+named `mx-donor-<mx_source_id>`, in the metadata namespace. The chart grants
+`get`, `create`, `update` and `delete` on `leases` through a namespaced `Role` and
+`RoleBinding` in that namespace, not through the `ClusterRole`; the example RBAC
+manifests carry the same rule. Without it, cold-start election fails and replicas
+load from storage. A backend without donor leases answers `DonorLease` with
+`UNIMPLEMENTED`, so clients fall back at once instead of retrying.
 
 Both CRD manifests are generated from the Rust types: after editing `modelexpress_server/src/{p2p,registry}/k8s_types.rs`, run `cargo run -p modelexpress-server --bin crdgen > examples/crds.yaml` and copy the output to `helm/crds/modelexpress-crds.yaml`; CI fails when `examples/crds.yaml` is stale.
 The chart creates a `ClusterRole` and `ClusterRoleBinding`, allowing the server
@@ -934,7 +945,7 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_ARTIFACT_BUNDLE_ROOT` | `$TMPDIR/modelexpress-artifacts` | Staging root for tarred cache artifact bundles. |
 | `MX_ARTIFACT_MOONCAKE_NAMESPACE` | `modelexpress/artifacts` | Key prefix used by the Mooncake artifact backend. |
 | `MX_MOONCAKE_CONFIG_PATH` | (unset) | Optional Mooncake JSON configuration file; `MOONCAKE_CONFIG_PATH` is the fallback. |
-| `MX_P2P_COLD_START` | `0` | Opt in to lease-coordinated concurrent cold starts with vLLM and a centralized Redis-backed MX server. Supports fixed non-elastic TP, PP, DP, EP and speculative decoding. TP, DP and PP have been validated on GPUs; EP has not. Prefill or decode context parallelism greater than one is rejected by the opt-in path; reload, sleep/wake and elastic EP are unsupported. |
+| `MX_P2P_COLD_START` | `0` | Opt in to lease-coordinated concurrent cold starts with vLLM and a centralized MX server on the Redis or Kubernetes metadata backend. Supports fixed non-elastic TP, PP, DP, EP and speculative decoding. TP, DP and PP have been validated on GPUs; EP has not. Prefill or decode context parallelism greater than one is rejected by the opt-in path; reload, sleep/wake and elastic EP are unsupported. |
 | `MX_P2P_COLD_START_WAIT_TIMEOUT_SECS` | `600` | Maximum time in seconds for cold-start donor discovery and election before skipping RDMA and continuing with the remaining load strategies. Also caps total donor lease renewal time from acquisition. Must be positive and less than 1500 seconds; invalid values use the default. This leaves a margin below the default 1800-second Gloo timeout, but deployments with a shorter CPU process-group timeout must configure a shorter MX wait. |
 | `MX_ARTIFACT_READY_URL` | engine-specific | Explicit HTTP readiness override for weights and artifacts. When unset, empty, or whitespace-only, both engines derive their health URLs from resolved serving settings. |
 | `MX_ARTIFACT_READY_TIMEOUT_SECS` | `1800` | Maximum time to wait for readiness and successful artifact publication before giving up. |
@@ -1263,7 +1274,8 @@ handles.
 ### P2P Metadata Exchange
 
 With `MX_P2P_COLD_START=1`, replica rank zero coordinates via a 60-second
-Redis lease, renewed every 20 seconds. Followers check READY ranks every two
+donor lease (a Redis key, or a `mx-donor-<source id>` Lease object on the
+Kubernetes backend), renewed every 20 seconds. Followers check READY ranks every two
 seconds. The server accepts lease terms from 1 to 600 seconds; this limits each
 term. The configured cold-start wait timeout also caps total donor renewal time
 from acquisition, after which the donor attempts to release the lease. The lease

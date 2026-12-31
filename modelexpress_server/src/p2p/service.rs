@@ -117,6 +117,20 @@ fn tagged<T>(body: T, outcome: RpcOutcome) -> Result<Response<T>, Status> {
 
 const MAX_DONOR_LEASE_TTL_SECONDS: u64 = 600;
 
+static DONOR_LEASES_UNSUPPORTED_LOGGED: std::sync::Once = std::sync::Once::new();
+
+/// A backend without donor leases is `UNIMPLEMENTED` so clients fall back at
+/// once; any other backend failure stays `UNAVAILABLE`, which clients retry.
+fn donor_lease_status(err: Box<dyn std::error::Error + Send + Sync>) -> Status {
+    if err.is::<crate::p2p::backend::DonorLeasesUnsupported>() {
+        DONOR_LEASES_UNSUPPORTED_LOGGED.call_once(|| {
+            warn!("DonorLease called, but {err}; replying UNIMPLEMENTED so clients fall back");
+        });
+        return Status::unimplemented(err.to_string());
+    }
+    Status::unavailable(format!("donor lease backend: {err}"))
+}
+
 /// P2P Service implementation
 pub struct P2pServiceImpl {
     state: Arc<P2pStateManager>,
@@ -189,7 +203,7 @@ impl P2pService for P2pServiceImpl {
             }
             _ => return Err(Status::invalid_argument("invalid lease action")),
         }
-        .map_err(|err| Status::unavailable(format!("donor lease backend: {err}")))?;
+        .map_err(donor_lease_status)?;
         Ok(Response::new(DonorLeaseResponse { success: result }))
     }
 
@@ -836,6 +850,40 @@ mod tests {
                     .success
             );
         }
+    }
+
+    #[tokio::test]
+    async fn donor_lease_service_maps_unsupported_to_unimplemented() {
+        use crate::p2p::backend::DonorLeasesUnsupported;
+
+        let mut mock = MockMetadataBackend::new();
+        mock.expect_try_acquire_donor_lease()
+            .times(2)
+            .returning(|_, _, _| Err(Box::new(DonorLeasesUnsupported)));
+        mock.expect_renew_donor_lease()
+            .times(1)
+            .returning(|_, _, _| Err("connection reset".into()));
+        let svc = make_service(mock);
+        let request = |action: DonorLeaseAction| {
+            Request::new(DonorLeaseRequest {
+                identity: Some(test_identity()),
+                owner_token: "owner".to_string(),
+                action: action as i32,
+                ttl_seconds: 60,
+            })
+        };
+        for _ in 0..2 {
+            let error = svc
+                .donor_lease(request(DonorLeaseAction::Acquire))
+                .await
+                .expect_err("unsupported backend");
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+        }
+        let error = svc
+            .donor_lease(request(DonorLeaseAction::Renew))
+            .await
+            .expect_err("backend failure");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
     }
 
     #[tokio::test]

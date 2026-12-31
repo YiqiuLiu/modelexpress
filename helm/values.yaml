@@ -23,7 +23,8 @@ serviceAccount:
   name: ""
   automount: false
   rbac:
-    # Enable ClusterRole + ClusterRoleBinding for the Kubernetes metadata backend.
+    # Enable ClusterRole + ClusterRoleBinding for the Kubernetes metadata backend,
+    # plus a namespaced Role + RoleBinding for cold-start donor Leases.
     # Required when MX_METADATA_BACKEND=kubernetes.
     enabled: false
 

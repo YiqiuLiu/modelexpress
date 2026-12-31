@@ -16,7 +16,7 @@ rules:
   # P2P metadata (MX_METADATA_BACKEND=kubernetes)
   - apiGroups: ["modelexpress.nvidia.com"]
     resources: ["modelmetadatas", "modelmetadatas/status"]
-    verbs: ["get", "list", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
@@ -35,6 +35,45 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: {{ include "modelexpress.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "modelexpress.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- $metadataNamespace := .Release.Namespace }}
+{{- with (.Values.env | default dict).MX_METADATA_NAMESPACE }}
+{{- $metadataNamespace = . }}
+{{- end }}
+{{- range .Values.extraEnv }}
+{{- if and (eq .name "MX_METADATA_NAMESPACE") .value }}
+{{- $metadataNamespace = .value }}
+{{- end }}
+{{- end }}
+# Cold-start donor leases (MX_P2P_COLD_START), namespaced so the server cannot
+# touch Leases outside the namespace that holds its metadata.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "modelexpress.fullname" . }}-donor-leases
+  namespace: {{ $metadataNamespace }}
+  labels:
+    {{- include "modelexpress.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "modelexpress.fullname" . }}-donor-leases
+  namespace: {{ $metadataNamespace }}
+  labels:
+    {{- include "modelexpress.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "modelexpress.fullname" . }}-donor-leases
 subjects:
   - kind: ServiceAccount
     name: {{ include "modelexpress.serviceAccountName" . }}

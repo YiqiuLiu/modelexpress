@@ -288,6 +288,8 @@ of the deployment export it, distinguished by `component`.
 | `mx_backend_ops_total` | Counter | `store`, `op`, `result` |
 | `mx_backend_op_seconds` | Histogram | `store`, `op`, `result` |
 | `mx_backend_ops_in_flight` | Gauge | `store`, `op` |
+| `mx_backend_k8s_reads_total` | Counter | `op`, `source` |
+| `mx_backend_k8s_heartbeats_total` | Counter | `result` |
 | `mx_registry_status_transitions_total` | Counter | `from`, `to` |
 | `mx_download_claims_total` | Counter | `result` |
 | `mx_download_lease_refresh_total` | Counter | `result` |
@@ -315,6 +317,18 @@ are plain gauges rather than the `_started_total`/`_finished_total` counter pair
 the client side uses, because that pattern exists to survive a SIGKILLed rank
 under multiprocess mode -- the server is one process with an in-process registry,
 so there is nothing to wedge.
+
+The two `mx_backend_k8s_*` families exist only on the Kubernetes metadata
+backend. `mx_backend_k8s_reads_total{source="cache"}` counts `ModelMetadata`
+reads served by the watch cache and `source="api"` those that went to the API
+server: all of them while the cache is off or has not synced, and heartbeat reads
+retried after a write conflict. A cache that never syncs (for example, missing
+`watch` RBAC) shows as `source="api"` alone. `mx_backend_k8s_heartbeats_total`
+splits `UpdateStatus` handling into `written`, `coalesced` (an unchanged heartbeat
+skipped under `MX_K8S_HEARTBEAT_COALESCE_SECS`) and `out_of_order` (older than the
+stored status, dropped). The server also logs the same counts at `info` every 30 seconds
+in which any occurred (`ModelMetadata reads: api=... cache=...; heartbeats: ...`),
+for clusters without a Prometheus scrape.
 
 ### The download lifecycle
 

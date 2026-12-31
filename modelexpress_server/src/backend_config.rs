@@ -17,10 +17,60 @@ pub enum BackendConfig {
     /// Redis backend — persistent, horizontally scalable
     Redis { url: String },
     /// Kubernetes CRD backend — native K8s integration
-    Kubernetes { namespace: String },
+    Kubernetes {
+        namespace: String,
+        options: KubernetesOptions,
+    },
     /// In-memory backend for tests and local dev (off in production).
     #[cfg(feature = "memory-backend")]
     Memory,
+}
+
+/// The client's default `MX_HEARTBEAT_INTERVAL_SECS`.
+const CLIENT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
+/// Slack for heartbeat jitter and RPC latency when capping the coalescing interval.
+const HEARTBEAT_COALESCE_MARGIN_SECS: u64 = 15;
+
+/// Read-path and heartbeat settings of the Kubernetes metadata backend.
+/// The default turns both the watch cache and heartbeat coalescing off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KubernetesOptions {
+    /// Serve `ModelMetadata` reads from a watch cache once it has synced.
+    pub watch_cache: bool,
+    /// Skip unchanged heartbeat writes while the last write is younger than
+    /// this; zero writes every heartbeat.
+    pub heartbeat_coalesce: std::time::Duration,
+}
+
+impl KubernetesOptions {
+    /// Read `MX_K8S_WATCH_CACHE` and `MX_K8S_HEARTBEAT_COALESCE_SECS`, capping
+    /// the coalescing interval against `MX_HEARTBEAT_TIMEOUT_SECS`.
+    pub fn from_env() -> Self {
+        let configured = modelexpress_common::envs::k8s_heartbeat_coalesce_secs();
+        let timeout = modelexpress_common::envs::heartbeat_timeout_secs();
+        let effective = Self::heartbeat_coalesce_secs(configured, timeout);
+        if effective != configured {
+            tracing::warn!(
+                "{}={configured} would let a healthy worker go unwritten past {}={timeout}; \
+                 coalescing heartbeats for at most {effective} s",
+                modelexpress_common::envs::MX_K8S_HEARTBEAT_COALESCE_SECS,
+                modelexpress_common::envs::MX_HEARTBEAT_TIMEOUT_SECS,
+            );
+        }
+        Self {
+            watch_cache: modelexpress_common::envs::k8s_watch_cache(),
+            heartbeat_coalesce: std::time::Duration::from_secs(effective),
+        }
+    }
+
+    /// A worker's record can go one coalescing interval plus one heartbeat
+    /// interval without a write, which has to stay under the reaper's timeout.
+    fn heartbeat_coalesce_secs(configured: u64, heartbeat_timeout_secs: u64) -> u64 {
+        let cap = heartbeat_timeout_secs
+            .saturating_sub(CLIENT_HEARTBEAT_INTERVAL_SECS)
+            .saturating_sub(HEARTBEAT_COALESCE_MARGIN_SECS);
+        configured.min(cap)
+    }
 }
 
 impl std::fmt::Display for BackendConfig {
@@ -51,6 +101,7 @@ impl BackendConfig {
             }),
             "kubernetes" | "k8s" | "crd" => Ok(Self::Kubernetes {
                 namespace: Self::k8s_namespace_from_env()?,
+                options: KubernetesOptions::from_env(),
             }),
             #[cfg(feature = "memory-backend")]
             "memory" => Ok(Self::Memory),
@@ -85,6 +136,7 @@ impl BackendConfig {
             }),
             "kubernetes" | "k8s" | "crd" => Ok(Self::Kubernetes {
                 namespace: k8s_namespace.to_string(),
+                options: KubernetesOptions::default(),
             }),
             #[cfg(feature = "memory-backend")]
             "memory" => Ok(Self::Memory),
@@ -149,7 +201,9 @@ mod tests {
         for alias in ["kubernetes", "k8s", "crd", "K8S", "Kubernetes"] {
             let cfg =
                 BackendConfig::from_type_str("X", alias, "redis://h:1", "prod").expect("k8s alias");
-            assert!(matches!(cfg, BackendConfig::Kubernetes { namespace } if namespace == "prod"));
+            assert!(
+                matches!(cfg, BackendConfig::Kubernetes { namespace, .. } if namespace == "prod")
+            );
         }
     }
 
@@ -190,6 +244,7 @@ mod tests {
         assert_eq!(redis.to_string(), "redis");
         let k8s = BackendConfig::Kubernetes {
             namespace: "prod".to_string(),
+            options: KubernetesOptions::default(),
         };
         assert_eq!(k8s.to_string(), "kubernetes");
     }
@@ -216,7 +271,40 @@ mod tests {
         let _g1 = EnvVarGuard::set(&lock, "MX_METADATA_BACKEND", "k8s");
         let _g2 = EnvVarGuard::set(&lock, "POD_NAMESPACE", "test-ns");
         let cfg = BackendConfig::from_env().expect("from_env k8s alias");
-        assert!(matches!(cfg, BackendConfig::Kubernetes { namespace } if namespace == "test-ns"));
+        assert!(
+            matches!(cfg, BackendConfig::Kubernetes { namespace, .. } if namespace == "test-ns")
+        );
+    }
+
+    #[test]
+    fn heartbeat_coalesce_is_capped_below_the_reaper_timeout() {
+        assert_eq!(KubernetesOptions::heartbeat_coalesce_secs(45, 90), 45);
+        assert_eq!(KubernetesOptions::heartbeat_coalesce_secs(0, 90), 0);
+        assert_eq!(KubernetesOptions::heartbeat_coalesce_secs(45, 60), 15);
+        assert_eq!(KubernetesOptions::heartbeat_coalesce_secs(45, 40), 0);
+        assert_eq!(KubernetesOptions::heartbeat_coalesce_secs(100, 300), 100);
+    }
+
+    #[test]
+    #[allow(clippy::await_holding_lock)]
+    fn from_env_reads_kubernetes_options() {
+        let lock = acquire_env_mutex();
+        let _g1 = EnvVarGuard::set(&lock, "MX_METADATA_BACKEND", "kubernetes");
+        let _g2 = EnvVarGuard::set(&lock, "POD_NAMESPACE", "test-ns");
+        let _g3 = EnvVarGuard::set(&lock, "MX_K8S_WATCH_CACHE", "off");
+        let _g4 = EnvVarGuard::set(&lock, "MX_K8S_HEARTBEAT_COALESCE_SECS", "45");
+        let _g5 = EnvVarGuard::set(&lock, "MX_HEARTBEAT_TIMEOUT_SECS", "60");
+        let cfg = BackendConfig::from_env().expect("from_env k8s");
+        let BackendConfig::Kubernetes { options, .. } = cfg else {
+            panic!("expected the kubernetes backend, got {cfg:?}");
+        };
+        assert_eq!(
+            options,
+            KubernetesOptions {
+                watch_cache: false,
+                heartbeat_coalesce: std::time::Duration::from_secs(15),
+            }
+        );
     }
 
     #[test]

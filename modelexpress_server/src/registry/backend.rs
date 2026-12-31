@@ -159,7 +159,7 @@ pub async fn create_registry_backend(
             backend.connect().await?;
             Ok(Arc::new(backend) as Arc<dyn RegistryBackend>)
         }
-        BackendConfig::Kubernetes { namespace } => {
+        BackendConfig::Kubernetes { namespace, .. } => {
             let backend = kubernetes::KubernetesRegistryBackend::new(&namespace).await?;
             backend.connect().await?;
             Ok(Arc::new(backend) as Arc<dyn RegistryBackend>)

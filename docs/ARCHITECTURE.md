@@ -396,7 +396,8 @@ Per-worker gRPC service started when `MX_P2P_METADATA=1`, or unconditionally whe
 See [`metadata.md`](metadata.md) for the full metadata architecture including storage schemas and coordination protocol.
 
 With `MX_P2P_COLD_START=1`, rank zero of each fixed vLLM worker group
-checks for READY sources and competes for a Redis lease per source identity.
+checks for READY sources and competes for a donor lease per source identity
+(a Redis key, or a `coordination.k8s.io` Lease on the Kubernetes backend).
 The lease holder skips RDMA in the strategy chain; followers wait for compatible
 READY ranks before using the chain. If coordination fails or the configured
 election wait expires, replicas also skip RDMA and can load concurrently from

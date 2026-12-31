@@ -129,6 +129,11 @@ pub const REDIS_PORT: &str = "REDIS_PORT";
 pub const MX_METADATA_NAMESPACE: &str = "MX_METADATA_NAMESPACE";
 /// Kubernetes namespace injected via the downward API for in-cluster pods.
 pub const POD_NAMESPACE: &str = "POD_NAMESPACE";
+/// Serve kubernetes-backend reads from a watch cache once it has synced.
+pub const MX_K8S_WATCH_CACHE: &str = "MX_K8S_WATCH_CACHE";
+/// Maximum age (seconds) of the last status write before an unchanged heartbeat
+/// is written anyway on the kubernetes backend; `0` disables coalescing.
+pub const MX_K8S_HEARTBEAT_COALESCE_SECS: &str = "MX_K8S_HEARTBEAT_COALESCE_SECS";
 
 // ── Refit collective (server) ───────────────────────────────────────────────
 /// Deadline (seconds) for a collective-refit weight transfer, armed per
@@ -181,6 +186,8 @@ const DEFAULT_REAPER_SCAN_INTERVAL_SECS: u64 = 30;
 /// on the timescale of downloads, not of scrapes.
 const DEFAULT_REGISTRY_STATS_INTERVAL_SECS: u64 = 60;
 const DEFAULT_HEARTBEAT_TIMEOUT_SECS: u64 = 90;
+const DEFAULT_K8S_WATCH_CACHE: bool = false;
+const DEFAULT_K8S_HEARTBEAT_COALESCE_SECS: u64 = 0;
 const DEFAULT_GC_TIMEOUT_SECS: u64 = 3600;
 /// Default collective-refit transfer timeout, matching the Python client's
 /// `MX_NCCL_REFIT_TRANSFER_TIMEOUT_S` default of 600.0 seconds.
@@ -309,6 +316,29 @@ pub fn metadata_namespace() -> Option<String> {
     env::var(MX_METADATA_NAMESPACE)
         .or_else(|_| env::var(POD_NAMESPACE))
         .ok()
+}
+
+/// Whether the kubernetes backend serves reads from its watch cache
+/// ([`MX_K8S_WATCH_CACHE`], default off). Accepts `1`/`0`, `on`/`off`,
+/// `yes`/`no`, `true`/`false`; anything else keeps the default.
+pub fn k8s_watch_cache() -> bool {
+    match env::var(MX_K8S_WATCH_CACHE)
+        .map(|v| v.trim().to_uppercase())
+        .as_deref()
+    {
+        Ok("1" | "ON" | "YES" | "TRUE") => true,
+        Ok("0" | "OFF" | "NO" | "FALSE") => false,
+        _ => DEFAULT_K8S_WATCH_CACHE,
+    }
+}
+
+/// Heartbeat write-coalescing interval in seconds for the kubernetes backend
+/// ([`MX_K8S_HEARTBEAT_COALESCE_SECS`], default `0`, which disables it; 45 suits the default 90 s heartbeat timeout).
+pub fn k8s_heartbeat_coalesce_secs() -> u64 {
+    env_u64(
+        MX_K8S_HEARTBEAT_COALESCE_SECS,
+        DEFAULT_K8S_HEARTBEAT_COALESCE_SECS,
+    )
 }
 
 /// Reaper scan interval in seconds ([`MX_REAPER_SCAN_INTERVAL_SECS`], default 30).
@@ -475,6 +505,11 @@ mod tests {
             "MX_REGISTRY_STATS_INTERVAL_SECS"
         );
         assert_eq!(MX_HEARTBEAT_TIMEOUT_SECS, "MX_HEARTBEAT_TIMEOUT_SECS");
+        assert_eq!(MX_K8S_WATCH_CACHE, "MX_K8S_WATCH_CACHE");
+        assert_eq!(
+            MX_K8S_HEARTBEAT_COALESCE_SECS,
+            "MX_K8S_HEARTBEAT_COALESCE_SECS"
+        );
         assert_eq!(MX_GC_TIMEOUT_SECS, "MX_GC_TIMEOUT_SECS");
         assert_eq!(MODEL_EXPRESS_SECURITY_MODE, "MODEL_EXPRESS_SECURITY_MODE");
         assert_eq!(
@@ -561,6 +596,39 @@ mod tests {
         let _n1 = EnvVarGuard::remove(&lock, MX_METADATA_NAMESPACE);
         let _n2 = EnvVarGuard::set(&lock, POD_NAMESPACE, "pod-ns");
         assert_eq!(metadata_namespace().as_deref(), Some("pod-ns"));
+    }
+
+    #[test]
+    fn k8s_backend_getters_default_parse_and_fallback() {
+        let lock = acquire_env_mutex();
+        let _c = EnvVarGuard::remove(&lock, MX_K8S_WATCH_CACHE);
+        let _h = EnvVarGuard::remove(&lock, MX_K8S_HEARTBEAT_COALESCE_SECS);
+        assert_eq!(k8s_watch_cache(), DEFAULT_K8S_WATCH_CACHE);
+        assert_eq!(
+            k8s_heartbeat_coalesce_secs(),
+            DEFAULT_K8S_HEARTBEAT_COALESCE_SECS
+        );
+
+        for (value, expected) in [
+            ("0", false),
+            (" off ", false),
+            ("False", false),
+            ("1", true),
+            ("on", true),
+            ("TRUE", true),
+            ("maybe", DEFAULT_K8S_WATCH_CACHE),
+        ] {
+            let _c = EnvVarGuard::set(&lock, MX_K8S_WATCH_CACHE, value);
+            assert_eq!(k8s_watch_cache(), expected, "MX_K8S_WATCH_CACHE={value:?}");
+        }
+
+        let _h = EnvVarGuard::set(&lock, MX_K8S_HEARTBEAT_COALESCE_SECS, "0");
+        assert_eq!(k8s_heartbeat_coalesce_secs(), 0);
+        let _h = EnvVarGuard::set(&lock, MX_K8S_HEARTBEAT_COALESCE_SECS, "-5");
+        assert_eq!(
+            k8s_heartbeat_coalesce_secs(),
+            DEFAULT_K8S_HEARTBEAT_COALESCE_SECS
+        );
     }
 
     #[test]

@@ -415,6 +415,11 @@ impl From<ArtifactSourceMetadataRecord> for ArtifactSourceMetadata {
     }
 }
 
+/// Returned by backends that do not implement cold-start donor leases.
+#[derive(Debug, thiserror::Error)]
+#[error("donor leases are not supported by this metadata backend")]
+pub struct DonorLeasesUnsupported;
+
 /// Trait for metadata backend implementations
 #[cfg_attr(test, mockall::automock)]
 #[allow(clippy::too_many_arguments)]
@@ -430,7 +435,7 @@ pub trait MetadataBackend: Send + Sync {
         _owner_token: &str,
         _duration: std::time::Duration,
     ) -> MetadataResult<bool> {
-        Err("donor leases are not supported by this metadata backend".into())
+        Err(Box::new(DonorLeasesUnsupported))
     }
 
     /// Renew an owned cold-start donor lease.
@@ -440,7 +445,7 @@ pub trait MetadataBackend: Send + Sync {
         _owner_token: &str,
         _duration: std::time::Duration,
     ) -> MetadataResult<bool> {
-        Err("donor leases are not supported by this metadata backend".into())
+        Err(Box::new(DonorLeasesUnsupported))
     }
 
     /// Release an owned cold-start donor lease.
@@ -449,7 +454,7 @@ pub trait MetadataBackend: Send + Sync {
         _compatibility_key: &str,
         _owner_token: &str,
     ) -> MetadataResult<bool> {
-        Err("donor leases are not supported by this metadata backend".into())
+        Err(Box::new(DonorLeasesUnsupported))
     }
 
     /// Publish metadata for a source worker.
@@ -560,16 +565,20 @@ pub trait MetadataBackend: Send + Sync {
 
 pub use crate::backend_config::BackendConfig;
 
-/// Create a backend from configuration.
-pub async fn create_backend(config: BackendConfig) -> MetadataResult<Arc<dyn MetadataBackend>> {
+/// Create a backend from configuration. `metrics` receives backend-specific
+/// counters, such as the Kubernetes watch-cache hit counts.
+pub async fn create_backend(
+    config: BackendConfig,
+    metrics: Option<crate::metrics::backend::BackendMetrics>,
+) -> MetadataResult<Arc<dyn MetadataBackend>> {
     match config {
         BackendConfig::Redis { url } => {
             let backend = redis::RedisBackend::new(&url);
             backend.connect().await?;
             Ok(Arc::new(backend) as Arc<dyn MetadataBackend>)
         }
-        BackendConfig::Kubernetes { namespace } => {
-            let backend = kubernetes::KubernetesBackend::new(&namespace).await?;
+        BackendConfig::Kubernetes { namespace, options } => {
+            let backend = kubernetes::KubernetesBackend::new(&namespace, options, metrics).await?;
             backend.connect().await?;
             Ok(Arc::new(backend) as Arc<dyn MetadataBackend>)
         }
@@ -740,9 +749,7 @@ mod tests {
         for result in errors {
             assert!(matches!(
                 result,
-                Err(error) if error.to_string().contains(
-                    "donor leases are not supported by this metadata backend"
-                )
+                Err(error) if error.is::<super::DonorLeasesUnsupported>()
             ));
         }
     }

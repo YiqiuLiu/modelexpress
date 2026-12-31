@@ -580,6 +580,8 @@ The `backend_type` discriminator is persisted in storage for unambiguous deseria
 | `MX_METADATA_NAMESPACE` / `POD_NAMESPACE` | (required for Kubernetes) | K8s namespace for CRD backend |
 | `MX_HEARTBEAT_INTERVAL_SECS` | `30` | Client heartbeat frequency |
 | `MX_HEARTBEAT_TIMEOUT_SECS` | `90` | Server reaper staleness threshold |
+| `MX_K8S_WATCH_CACHE` | `0` | Kubernetes backend, opt-in: serve reads from a `ModelMetadata` watch cache once synced |
+| `MX_K8S_HEARTBEAT_COALESCE_SECS` | `0` | Kubernetes backend, opt-in: maximum age of the last status write before an unchanged heartbeat is written anyway (`45` suits the default timeout); `0` disables |
 | `MX_REAPER_SCAN_INTERVAL_SECS` | `30` | Server reaper scan frequency |
 | `MX_GC_TIMEOUT_SECS` | `3600` | Time before stale entries are deleted |
 | `MX_POOL_REG` | `1` (`0` with `MX_VMM_ARENA=1`) | Register each unique cudaMalloc allocation instead of each tensor (allocation-level NIXL registration) |

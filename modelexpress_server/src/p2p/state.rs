@@ -62,7 +62,7 @@ impl P2pStateManager {
         config: BackendConfig,
     ) -> MetadataResult<Arc<dyn MetadataBackend>> {
         let Some(metrics) = self.metrics.clone() else {
-            return create_backend(config).await;
+            return create_backend(config, None).await;
         };
         // The connect is timed around the factory rather than through the
         // decorator's own `connect` forward. `create_backend` connects the
@@ -71,7 +71,11 @@ impl P2pStateManager {
         // startup-only path: `get_backend` reconnects lazily, so a flapping
         // backend shows up here as repeated `connect` failures.
         let backend = metrics
-            .time(Store::P2p, "connect", create_backend(config))
+            .time(
+                Store::P2p,
+                "connect",
+                create_backend(config, Some(metrics.clone())),
+            )
             .await?;
         Ok(InstrumentedMetadataBackend::wrap(backend, metrics))
     }
